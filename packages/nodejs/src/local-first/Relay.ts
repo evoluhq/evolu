@@ -297,7 +297,11 @@ export const createRelay =
         // settle.
         daemon(async (run) =>
           tryAsync(
-            () => isOwnerAllowed(ownerId, { signal: run.signal }),
+            () =>
+              isOwnerAllowed(ownerId, {
+                signal: run.signal,
+                url: request.url ?? "",
+              }),
             (error) => ({ type: "OwnerAuthorizationError", error }) as const,
           ),
         ),

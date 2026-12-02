@@ -1114,6 +1114,22 @@ describe("createRelay", () => {
     assertNotUndefined(signal);
   });
 
+  it("authorizes websocket upgrades with the handshake URL", async () => {
+    let url: string | undefined;
+
+    await using setup = await startTestRelay({
+      isOwnerAllowed: (_ownerId, options) => {
+        url = options.url;
+        return options.url.includes("/device-cert-1/");
+      },
+    });
+    await using _ws = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/device-cert-1/?ownerId=${testAppOwner.id}`,
+    );
+
+    assertEqual(url, `/device-cert-1/?ownerId=${testAppOwner.id}`);
+  });
+
   it("aborts pending owner authorization when relay is disposed", async () => {
     const signalPromise = Promise.withResolvers<AbortSignal>();
     const pendingAuthorization = Promise.withResolvers<boolean>();

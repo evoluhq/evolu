@@ -76,8 +76,13 @@ export interface RelayConfig extends StorageConfig {
    * relay. If this callback is not provided, all owners are allowed.
    *
    * The callback receives the {@link OwnerId} and an options object with an
-   * abort `AbortSignal`, and returns a {@link Awaitable} boolean: `true` to
-   * allow access, or `false` to deny.
+   * abort `AbortSignal` and the request target of the WebSocket handshake as
+   * `url`, and returns a {@link Awaitable} boolean: `true` to allow access, or
+   * `false` to deny.
+   *
+   * A relay that admits a connection by a credential beyond the OwnerId, such
+   * as a token that a reverse proxy checks, takes it in the path, as `RelayUrl`
+   * describes, and reads it from there.
    *
    * The callback can be synchronous (for SQLite or in-memory checks) or
    * asynchronous (for calling remote APIs).
@@ -161,6 +166,7 @@ export interface RelayConfig extends StorageConfig {
    * assertEqual(
    *   await isOwnerAllowed(appOwner.id, {
    *     signal: new AbortController().signal,
+   *     url: `/?ownerId=${appOwner.id}`,
    *   }),
    *   true,
    * );
@@ -172,6 +178,8 @@ export interface RelayConfig extends StorageConfig {
     options: {
       /** Aborted when the relay stops waiting for the access check. */
       readonly signal: AbortSignal;
+      /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
+      readonly url: string;
     },
   ) => Awaitable<boolean>;
 }
