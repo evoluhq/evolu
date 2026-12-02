@@ -32,6 +32,7 @@ import {
   ownerIdToOwnerIdBytes,
   type OwnerWebSocketTransport,
   parseOwnerIdFromOwnerWebSocketTransportUrl,
+  parseProtocolHeader,
   type Relay,
   type RelayConfig,
   relayHeartbeatInterval,
@@ -104,14 +105,14 @@ export const createRelayDeps = (): RelayDeps => ({
  * its requests wait, and it serves a request only after the previous reply is
  * written to the connection, so a client that sends requests faster than it
  * reads the replies is slowed down instead of growing the relay's memory. A
- * request waiting for an asynchronous `isOwnerWithinQuota` holds the later
- * requests of its connection, which the relay meanwhile neither reads nor
- * pings, so the callback should settle quickly. One answer makes a bounded
- * number of storage reads, so one request holds the relay only briefly. Limit
- * connections per IP address in a reverse proxy in front of the relay, and let
- * it keep an idle connection open for more than {@link relayHeartbeatInterval},
- * because the relay sends the heartbeats that {@link OwnerWebSocketTransport}
- * describes.
+ * request waiting for an asynchronous `isOwnerWithinQuota` or
+ * `authorizedOwners` holds the later requests of its connection, which the
+ * relay meanwhile neither reads nor pings, so the callbacks should settle
+ * quickly. One answer makes a bounded number of storage reads, so one request
+ * holds the relay only briefly. Limit connections per IP address in a reverse
+ * proxy in front of the relay, and let it keep an idle connection open for more
+ * than {@link relayHeartbeatInterval}, because the relay sends the heartbeats
+ * that {@link OwnerWebSocketTransport} describes.
  *
  * For uptime monitors and container health checks, the relay answers `GET` and
  * `HEAD` requests for `/health` with status 200 and `{"status":"ok"}` while its
@@ -140,6 +141,7 @@ export const createRelay =
     port = 443 as Port,
     name = "evolu-relay" as Name,
     isOwnerAllowed,
+    authorizedOwners,
     isOwnerWithinQuota,
     pingInterval = "30s",
   }: NodeJsRelayConfig): Task<Relay, never, RelayDeps> =>
@@ -217,6 +219,18 @@ export const createRelay =
 
     const storage = createRelaySqliteStorage(deps)({ isOwnerWithinQuota });
     const relayRun = disposer.use(run.create({ storage }));
+
+    /**
+     * The owners a connection may sync, or `null` for any owner. Returns an
+     * error when {@link RelayConfig.authorizedOwners} throws.
+     */
+    const getAuthorizedOwnerIds = async (ownerId: OwnerId, url: string) =>
+      authorizedOwners === undefined
+        ? ok(null)
+        : tryAsync(
+            () => authorizedOwners(ownerId, { url }),
+            (error) => ({ type: "OwnerAuthorizationError", error }) as const,
+          );
 
     const pingClients = (): void => {
       for (const client of wss.clients) {
@@ -339,6 +353,26 @@ export const createRelay =
           return;
         }
 
+        // A connection that may sync no owner cannot serve a request, so
+        // refuse it here rather than at its first request.
+        const authorizedOwnerIds = await getAuthorizedOwnerIds(
+          ownerId,
+          request.url ?? "",
+        );
+        if (!authorizedOwnerIds.ok) {
+          console.error(authorizedOwnerIds.error.error);
+          respondAndDestroy(503);
+          return;
+        }
+        if (
+          authorizedOwnerIds.value !== null &&
+          authorizedOwnerIds.value.length === 0
+        ) {
+          console.debug("no owner authorized for connection", ownerId);
+          respondAndDestroy(401);
+          return;
+        }
+
         completeUpgrade();
       })();
     });
@@ -355,6 +389,9 @@ export const createRelay =
       request.socket.on("data", () => {
         activeSockets.add(ws);
       });
+
+      // The handshake URL is the same for every request of this connection.
+      const connectionUrl = request.url ?? "";
 
       const options: ApplyProtocolMessageAsRelayOptions = {
         subscribe: (ownerId) => {
@@ -423,6 +460,36 @@ export const createRelay =
             // before it would subscribe the closed connection again.
             const request = requests.shift();
             if (request === undefined) break;
+
+            // Check before serving, so a revoked owner loses the connection on
+            // its next request instead of the relay tracking sockets.
+            if (authorizedOwners) {
+              const header = parseProtocolHeader(request);
+              // A malformed request is answered or dropped below.
+              if (header.ok) {
+                const authorizedOwnerIds = await getAuthorizedOwnerIds(
+                  header.value.ownerId,
+                  connectionUrl,
+                );
+                if (
+                  !authorizedOwnerIds.ok ||
+                  (authorizedOwnerIds.value !== null &&
+                    !authorizedOwnerIds.value.includes(header.value.ownerId))
+                ) {
+                  if (authorizedOwnerIds.ok) {
+                    console.debug(
+                      "owner not authorized on connection",
+                      header.value.ownerId,
+                    );
+                  } else {
+                    console.error(authorizedOwnerIds.error.error);
+                  }
+                  requests.length = 0;
+                  ws.close(1008, "Owner not authorized");
+                  break;
+                }
+              }
+            }
 
             const response = await run.abortable(
               applyProtocolMessageAsRelay(request, options),

@@ -182,6 +182,37 @@ export interface RelayConfig extends StorageConfig {
       readonly url: string;
     },
   ) => Awaitable<boolean>;
+
+  /**
+   * Optional callback that returns the {@link OwnerId}s a connection may sync.
+   * If this callback is not provided, a connection may sync any owner, as
+   * before.
+   *
+   * The callback receives the {@link OwnerId} the connection named in its
+   * handshake and the handshake's request target as `url`, and returns the
+   * OwnerIds the connection may sync. `null` allows every owner; an empty array
+   * allows none.
+   *
+   * A relay calls it after it admits a connection and again before each
+   * request. A request that names an OwnerId outside the returned set is not
+   * served, and the relay closes the connection. A relay can thus revoke access
+   * that changes while a connection lives, such as the revocation of a device,
+   * on its next request without tracking sockets.
+   *
+   * This closes the caveat that an admitted connection can sync any owner,
+   * which {@link RelayConfig.isOwnerAllowed} alone cannot prevent: it checks
+   * only the OwnerId a connection names when it connects. It is the
+   * connection-account primitive of
+   * [#735](https://github.com/evoluhq/evolu/issues/735). An app that shares its
+   * data among owners returns every OwnerId its connection may sync.
+   */
+  readonly authorizedOwners?: (
+    ownerId: OwnerId,
+    options: {
+      /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
+      readonly url: string;
+    },
+  ) => Awaitable<ReadonlyArray<OwnerId> | null>;
 }
 
 /**
@@ -208,7 +239,7 @@ export interface Relay extends AsyncDisposable {
    * write stores no write key either. {@link RelayConfig.isOwnerAllowed} is not
    * enough: it checks only the OwnerId a connection names when it connects, and
    * an admitted connection can sync any owner, such as one an app shares among
-   * its owners.
+   * its owners. Refuse those owners with {@link RelayConfig.authorizedOwners}.
    *
    * It deletes in one SQLite transaction, during which the relay serves no
    * connection, and which needs free disk space for a journal of about the

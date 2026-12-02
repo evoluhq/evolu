@@ -1130,6 +1130,69 @@ describe("createRelay", () => {
     assertEqual(url, `/device-cert-1/?ownerId=${testAppOwner.id}`);
   });
 
+  it("rejects a request for an owner the connection may not sync", async () => {
+    await using setup = await startTestRelay({
+      authorizedOwners: () => [testAppOwner.id],
+    });
+    const { console } = setup;
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+    console.clearEntries();
+    let closeCode: number | null = null;
+    socket.socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
+
+    socket.send(
+      createProtocolMessageBuffer(testRelayAppOwner2.id, {
+        messageType: MessageType.Request,
+        subscriptionFlag: SubscriptionFlags.Subscribe,
+      }).unwrap(),
+    );
+
+    await assertEventually(() => closeCode !== null);
+    assertEqual(closeCode, 1008);
+    assertFalse(
+      console
+        .getEntriesSnapshot()
+        .some(
+          (entry) => entry.method === "debug" && entry.args[0] === "subscribe",
+        ),
+    );
+    assertEqual(
+      countOwnerRows(
+        setup.driver,
+        ownerIdToOwnerIdBytes(testRelayAppOwner2.id),
+      ),
+      [0, 0, 0, 0],
+    );
+  });
+
+  it("syncs any owner without authorizedOwners", async () => {
+    await using setup = await startTestRelay();
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+
+    const response = socket.waitForMessage();
+    socket.send(
+      createProtocolUploadFromCrdtMessages(setupCryptoDeps(setup.run.deps))(
+        testRelayAppOwner2,
+        [testCreateCrdtMessage(testCreateId()(), 1, "Victoria")],
+      ).message,
+    );
+
+    assertInstanceOf(await response, Uint8Array);
+    assertEqual(
+      countOwnerRows(
+        setup.driver,
+        ownerIdToOwnerIdBytes(testRelayAppOwner2.id),
+      ),
+      [1, 1, 1, 1],
+    );
+  });
+
   it("aborts pending owner authorization when relay is disposed", async () => {
     const signalPromise = Promise.withResolvers<AbortSignal>();
     const pendingAuthorization = Promise.withResolvers<boolean>();
