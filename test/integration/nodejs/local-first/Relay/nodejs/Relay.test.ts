@@ -1173,6 +1173,49 @@ describe("createRelay", () => {
     assertEqual(response.statusCode, 401);
   });
 
+  it("serves the owners a connection was admitted for", async () => {
+    await using setup = await startTestRelay({
+      authorizedOwners: () => [testAppOwner.id],
+    });
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+
+    const subscribed = socket.waitForMessage();
+    socket.send(
+      createProtocolMessageBuffer(testAppOwner.id, {
+        messageType: MessageType.Request,
+        subscriptionFlag: SubscriptionFlags.Subscribe,
+      }).unwrap(),
+    );
+    await subscribed;
+
+    const synced = socket.waitForMessage();
+    socket.send(
+      createProtocolUploadFromCrdtMessages(setupCryptoDeps(setup.run.deps))(
+        testAppOwner,
+        [testCreateCrdtMessage(testCreateId()(), 1, "Victoria")],
+      ).message,
+    );
+
+    assertInstanceOf(await synced, Uint8Array);
+    assertEqual(
+      countOwnerRows(setup.driver, ownerIdToOwnerIdBytes(testAppOwner.id)),
+      [1, 1, 1, 1],
+    );
+  });
+
+  it("rejects websocket upgrades without ownerId when no callback is set", async () => {
+    await using setup = await startTestRelay();
+
+    const response = await testSendWebSocketUpgradeRequest(
+      setup.relay.port,
+      "/",
+    );
+
+    assertEqual(response.statusCode, 400);
+  });
+
   it("rejects a request for an owner the connection was not admitted for", async () => {
     await using setup = await startTestRelay({
       authorizedOwners: () => [testAppOwner.id],
@@ -1243,8 +1286,12 @@ describe("createRelay", () => {
 
   it("rejects a request when revalidation fails", async () => {
     let isAllowed = true;
+    const heartbeatFlags: Array<boolean> = [];
     await using setup = await startTestRelay({
-      revalidateConnection: () => isAllowed,
+      revalidateConnection: (_ownerId, { heartbeat }) => {
+        heartbeatFlags.push(heartbeat);
+        return isAllowed;
+      },
     });
     const { console } = setup;
     await using socket = await setupRelayWebSocket(
@@ -1266,6 +1313,8 @@ describe("createRelay", () => {
 
     await assertEventually(() => closeCode !== null);
     assertEqual(closeCode, 1008);
+    // The request path never claims to be the heartbeat.
+    assertEqual(heartbeatFlags, [false]);
     assertFalse(
       console
         .getEntriesSnapshot()
@@ -1332,11 +1381,96 @@ describe("createRelay", () => {
     assertEqual(idle.socket.readyState, WebSocket.OPEN);
   });
 
-  it("revalidates subscribed connections on the heartbeat", async () => {
-    let isAllowed = true;
+  it("runs one heartbeat revalidation at a time per connection", async () => {
+    let isLatched = false;
+    let calls = 0;
+    let releaseRevalidation: ((isAllowed: boolean) => void) | undefined;
     await using setup = await startTestRelay({
       pingInterval: "50ms",
-      revalidateConnection: () => isAllowed,
+      revalidateConnection: () => {
+        calls++;
+        if (!isLatched) return true;
+        return new Promise<boolean>((resolve) => {
+          releaseRevalidation = resolve;
+        });
+      },
+    });
+    const { time } = setup.run.deps;
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+    const subscribed = socket.waitForMessage();
+    socket.send(
+      createProtocolMessageBuffer(testAppOwner.id, {
+        messageType: MessageType.Request,
+        subscriptionFlag: SubscriptionFlags.Subscribe,
+      }).unwrap(),
+    );
+    await subscribed;
+
+    let closeCode: number | null = null;
+    socket.socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
+
+    isLatched = true;
+    calls = 0;
+    time.advance("50ms");
+    // Let the client's pong arrive before the next tick.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    time.advance("50ms");
+    // Both ticks await the same in-flight heartbeat check.
+    assertEqual(calls, 1);
+
+    releaseRevalidation?.(false);
+    await assertEventually(() => closeCode !== null);
+    assertEqual(closeCode, 1008);
+    assertEqual(calls, 1);
+  });
+
+  it("closes a connection when revalidation times out", async () => {
+    await using setup = await startTestRelay({
+      revalidateConnection: () =>
+        new Promise<boolean>(() => {
+          // Never settles, so the relay's timeout must close the connection.
+        }),
+    });
+    const { time } = setup.run.deps;
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+    let closeCode: number | null = null;
+    socket.socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
+
+    socket.send(
+      createProtocolMessageBuffer(testAppOwner.id, {
+        messageType: MessageType.Request,
+      }).unwrap(),
+    );
+    // Let the request start, then pass the revalidation timeout on the fake
+    // clock.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    time.advance("5s");
+
+    await assertEventually(() => closeCode !== null);
+    assertEqual(closeCode, 1008);
+  });
+
+  it("revalidates subscribed connections on the heartbeat", async () => {
+    let isAllowed = true;
+    const heartbeatFlags: Array<boolean> = [];
+    await using setup = await startTestRelay({
+      pingInterval: "50ms",
+      revalidateConnection: (_ownerId, { heartbeat }) => {
+        heartbeatFlags.push(heartbeat);
+        return isAllowed;
+      },
     });
     const { time } = setup.run.deps;
     await using socket = await setupRelayWebSocket(
@@ -1386,6 +1520,8 @@ describe("createRelay", () => {
       setTimeout(resolve, 100);
     });
     assertEqual(receivedBroadcasts, 0);
+    // The subscribe request, the heartbeat tick, then the writer's request.
+    assertEqual(heartbeatFlags, [false, true, false]);
   });
 
   it("syncs any owner without authorizedOwners", async () => {

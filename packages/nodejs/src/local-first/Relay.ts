@@ -243,34 +243,53 @@ export const createRelay =
     // What each admitted connection may sync, captured once at handshake.
     const admissionBySocket = new WeakMap<WebSocket, ConnectionAdmission>();
 
+    // A missing admission fails closed: no owner, so no request is served.
+    const emptyOwnerIdSet: ReadonlySet<OwnerId> = new Set();
+
     /** How long a connection's revalidation may take before it fails closed. */
     const revalidationTimeout = "5s" as PositiveDuration;
 
+    /** A revalidation in flight, with the path that started it. */
+    interface InFlightRevalidation {
+      readonly heartbeat: boolean;
+      readonly promise: Promise<boolean>;
+    }
+
     /**
-     * Revalidation in flight per connection, shared by the heartbeat and the
-     * requests of that connection.
+     * Revalidation in flight per connection, shared by the heartbeat ticks and
+     * the requests of that connection.
      */
-    const revalidationBySocket = new WeakMap<WebSocket, Promise<boolean>>();
+    const revalidationBySocket = new WeakMap<WebSocket, InFlightRevalidation>();
 
     /**
      * Whether the relay may keep serving a connection, from
-     * {@link RelayConfig.revalidateConnection}. The heartbeat and the
-     * connection's requests await the same check, so a slow callback does not
-     * run once per request. A check that throws or takes longer than five
-     * seconds fails closed.
+     * {@link RelayConfig.revalidateConnection}. A heartbeat and the connection's
+     * requests await the same check, so a slow callback does not run once per
+     * request. A heartbeat never reuses a check the request path started,
+     * because it must force a fresh decision. A check that throws or takes
+     * longer than five seconds fails closed.
      */
-    const getRevalidation = (ws: WebSocket): Promise<boolean> => {
+    const getRevalidation = (
+      ws: WebSocket,
+      heartbeat: boolean,
+    ): Promise<boolean> => {
       const revalidate = revalidateConnection;
       if (revalidate === undefined) return Promise.resolve(true);
       const inFlight = revalidationBySocket.get(ws);
-      if (inFlight !== undefined) return inFlight;
+      if (inFlight !== undefined && (!heartbeat || inFlight.heartbeat)) {
+        return inFlight.promise;
+      }
       // Every connection with this callback was admitted with an OwnerId.
       const admission = admissionBySocket.get(ws);
       if (admission === undefined) return Promise.resolve(false);
 
       const check = async (): Promise<boolean> => {
         const result = await tryAsync(
-          () => revalidate(admission.ownerId, { url: admission.url }),
+          () =>
+            revalidate(admission.ownerId, {
+              url: admission.url,
+              heartbeat,
+            }),
           (error) => ({ type: "OwnerAuthorizationError", error }) as const,
         );
         if (!result.ok) {
@@ -287,18 +306,23 @@ export const createRelay =
         }, revalidationTimeout);
       });
 
-      const revalidation = (async () => {
+      let entry: InFlightRevalidation | undefined;
+      const promise = (async () => {
         try {
           // A callback that never settles must not block revalidation forever.
           return await Promise.race([check(), timeout]);
         } finally {
           if (timeoutId !== undefined) run.deps.time.clearTimeout(timeoutId);
-          revalidationBySocket.delete(ws);
+          // Remove only this entry; a heartbeat may have replaced it.
+          if (entry !== undefined && revalidationBySocket.get(ws) === entry) {
+            revalidationBySocket.delete(ws);
+          }
         }
       })();
 
-      revalidationBySocket.set(ws, revalidation);
-      return revalidation;
+      entry = { heartbeat, promise };
+      revalidationBySocket.set(ws, entry);
+      return promise;
     };
 
     /**
@@ -311,7 +335,7 @@ export const createRelay =
         if (client.readyState !== WebSocket.OPEN) continue;
         if (ownerSocketRelation.aCountForB(client) === 0) continue;
         void (async () => {
-          if (await getRevalidation(client)) return;
+          if (await getRevalidation(client, true)) return;
           console.debug("revalidation refused the connection");
           ownerSocketRelation.removeByB(client);
           client.close(1008, "Connection not authorized");
@@ -410,7 +434,7 @@ export const createRelay =
           const authorizeOwners = authorizedOwners;
           if (authorizeOwners !== undefined) {
             const authorized = await tryAsync(
-              () => authorizeOwners(ownerId, { url }),
+              () => authorizeOwners(ownerId, { signal: run.signal, url }),
               (error) => ({ type: "OwnerAuthorizationError", error }) as const,
             );
             if (!authorized.ok) return authorized;
@@ -464,9 +488,10 @@ export const createRelay =
         if (socket.destroyed) return;
 
         const { authorizedOwnerIds } = result.value;
-        // A connection that may sync no owner cannot serve a request.
-        if (authorizedOwnerIds !== null && authorizedOwnerIds.size === 0) {
-          console.debug("no owner authorized for connection", ownerId);
+        // A connection that may sync no owner, including the one it names,
+        // cannot serve a request.
+        if (authorizedOwnerIds !== null && !authorizedOwnerIds.has(ownerId)) {
+          console.debug("owner not authorized on connection", ownerId);
           respondAndDestroy(401);
           return;
         }
@@ -488,9 +513,16 @@ export const createRelay =
         activeSockets.add(ws);
       });
 
-      // The owners this connection may sync, captured when it was admitted.
+      // The owners this connection may sync, captured when it was admitted. A
+      // missing admission fails closed when the relay bounds owners; without
+      // `authorizedOwners`, no owner is bound, as on earlier releases.
+      const admission = admissionBySocket.get(ws);
       const authorizedOwnerIds =
-        admissionBySocket.get(ws)?.authorizedOwnerIds ?? null;
+        admission !== undefined
+          ? admission.authorizedOwnerIds
+          : authorizedOwners === undefined
+            ? null
+            : emptyOwnerIdSet;
 
       const options: ApplyProtocolMessageAsRelayOptions = {
         subscribe: (ownerId) => {
@@ -579,7 +611,7 @@ export const createRelay =
               break;
             }
 
-            if (!(await getRevalidation(ws))) {
+            if (!(await getRevalidation(ws, false))) {
               console.debug("revalidation refused the connection");
               requests.length = 0;
               ownerSocketRelation.removeByB(ws);

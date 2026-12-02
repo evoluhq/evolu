@@ -110,7 +110,8 @@ export interface RelayConfig extends StorageConfig {
    * {@link Relay.deleteOwner}, which removes the squatter's key and the data
    * stored with it. This callback does not prevent that: it receives only the
    * OwnerId of a connection, which a squatter can name as well, and every
-   * message on the connection can name another owner.
+   * message on the connection can name another owner unless
+   * {@link RelayConfig.authorizedOwners} bounds the connection.
    *
    * Owners specify which relays to connect to via `OwnerTransport`. In
    * WebSocket-based implementations, this check occurs before accepting the
@@ -219,6 +220,8 @@ export interface RelayConfig extends StorageConfig {
   readonly authorizedOwners?: (
     ownerId: OwnerId,
     options: {
+      /** Aborted when the client disconnects while the relay waits. */
+      readonly signal: AbortSignal;
       /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
       readonly url: string;
     },
@@ -228,19 +231,29 @@ export interface RelayConfig extends StorageConfig {
    * Optional callback that returns whether a connection may continue.
    *
    * The callback receives the {@link OwnerId} the connection named in its
-   * handshake and the handshake's request target as `url`. A relay calls it
-   * before every request and on every heartbeat for each connection subscribed
-   * to an owner. A `false` result, a throw, or a check that a relay bounds and
-   * times out, unsubscribes the connection from every owner and closes it. A
-   * relay can thus revoke access that changes while a connection lives,
-   * including for an idle subscriber that only waits for broadcasts, without
-   * tracking sockets.
+   * handshake, the handshake's request target as `url`, and whether the relay
+   * calls it from a heartbeat. A relay calls it before every request and on
+   * every heartbeat for each connection subscribed to an owner. A `false`
+   * result, a throw, or a check that a relay bounds and times out, unsubscribes
+   * the connection from every owner and closes it. A relay can thus revoke
+   * access that changes while a connection lives, including for an idle
+   * subscriber that only waits for broadcasts, without tracking sockets.
+   *
+   * A heartbeat call should force a fresh decision. Reusing a cached one would
+   * add the cache lifetime to the heartbeat interval, so the worst-case
+   * revocation delay would exceed one heartbeat. A request call may reuse a
+   * short cache.
    */
   readonly revalidateConnection?: (
     ownerId: OwnerId,
     options: {
       /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
       readonly url: string;
+      /**
+       * `true` on the heartbeat of a subscribed connection, `false` before a
+       * request.
+       */
+      readonly heartbeat: boolean;
     },
   ) => Awaitable<boolean>;
 }
