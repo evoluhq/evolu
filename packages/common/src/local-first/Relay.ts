@@ -40,6 +40,7 @@ import {
   // OwnerTransport,
   type OwnerWebSocketTransport,
   OwnerWriteKey,
+  type RelayUrl,
 } from "./Owner.ts";
 import type { ProtocolWriteError, ProtocolWriteKeyError } from "./Protocol.ts";
 import type {
@@ -76,8 +77,15 @@ export interface RelayConfig extends StorageConfig {
    * relay. If this callback is not provided, all owners are allowed.
    *
    * The callback receives the {@link OwnerId} and an options object with an
-   * abort `AbortSignal`, and returns a {@link Awaitable} boolean: `true` to
-   * allow access, or `false` to deny.
+   * abort `AbortSignal` and the request target of the WebSocket handshake as
+   * `url`, and returns a {@link Awaitable} boolean: `true` to allow access, or
+   * `false` to deny.
+   *
+   * A relay that admits a connection by a credential beyond the OwnerId takes
+   * it in the path, because {@link RelayUrl} has no query; the relay reads it
+   * from `url`. Such a credential is visible to every proxy and access log on
+   * the way, and admits every owner on that relay unless the connection is also
+   * owner bound, so the proxy must rate-limit it.
    *
    * The callback can be synchronous (for SQLite or in-memory checks) or
    * asynchronous (for calling remote APIs).
@@ -102,7 +110,8 @@ export interface RelayConfig extends StorageConfig {
    * {@link Relay.deleteOwner}, which removes the squatter's key and the data
    * stored with it. This callback does not prevent that: it receives only the
    * OwnerId of a connection, which a squatter can name as well, and every
-   * message on the connection can name another owner.
+   * message on the connection can name another owner unless
+   * {@link RelayConfig.authorizedOwners} bounds the connection.
    *
    * Owners specify which relays to connect to via `OwnerTransport`. In
    * WebSocket-based implementations, this check occurs before accepting the
@@ -133,9 +142,11 @@ export interface RelayConfig extends StorageConfig {
    * const appOwner = createAppOwner(
    *   createOwnerSecret({ randomBytes: createRandomBytes() }),
    * );
-   * // Client: include the OwnerId so the relay can admit the connection.
+   * // Client: put the relay's path credential in the URL and include the
+   * // OwnerId so the relay can admit the connection.
+   * const relayToken = "device-cert-1";
    * const transport = createOwnerWebSocketTransport({
-   *   url: RelayUrl.orThrow("wss://relay.evolu.dev/"),
+   *   url: RelayUrl.orThrow(`wss://relay.evolu.dev/${relayToken}/`),
    *   ownerId: appOwner.id,
    * });
    *
@@ -152,18 +163,23 @@ export interface RelayConfig extends StorageConfig {
    *   true
    * >();
    *
-   * // Relay: accept owners allowed by the app's access policy.
+   * // Relay: accept owners allowed by the app's access policy that present
+   * // the expected path credential.
    * type IsOwnerAllowed = NonNullable<RelayConfig["isOwnerAllowed"]>;
    * const allowedOwnerIds = new Set([appOwner.id]);
-   * const isOwnerAllowed: IsOwnerAllowed = (ownerId, { signal }) =>
-   *   !signal.aborted && allowedOwnerIds.has(ownerId);
+   * const isOwnerAllowed: IsOwnerAllowed = (ownerId, { signal, url }) =>
+   *   !signal.aborted &&
+   *   allowedOwnerIds.has(ownerId) &&
+   *   url.startsWith(`/${relayToken}/`);
    *
    * assertEqual(
    *   await isOwnerAllowed(appOwner.id, {
    *     signal: new AbortController().signal,
+   *     url: `/${relayToken}/?ownerId=${appOwner.id}`,
    *   }),
    *   true,
    * );
+   * assertTrue(transport.url.includes(`/${relayToken}/`));
    * assertTrue(transport.url.includes(`ownerId=${appOwner.id}`));
    * ```
    */
@@ -172,6 +188,72 @@ export interface RelayConfig extends StorageConfig {
     options: {
       /** Aborted when the relay stops waiting for the access check. */
       readonly signal: AbortSignal;
+      /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
+      readonly url: string;
+    },
+  ) => Awaitable<boolean>;
+
+  /**
+   * Optional callback that returns the {@link OwnerId}s a connection may sync.
+   * If this callback is not provided, a connection may sync any owner, as
+   * before.
+   *
+   * The callback receives the {@link OwnerId} the connection named in its
+   * handshake and the handshake's request target as `url`, and returns the
+   * OwnerIds the connection may sync. `null` allows every owner; an empty array
+   * allows none.
+   *
+   * A relay captures the result once, when it admits the connection, and does
+   * not call the callback again. It waits for the callback during the upgrade
+   * and aborts it if the client disconnects first. Every request must name an
+   * OwnerId from that set in its protocol header; the relay checks it before it
+   * dispatches by protocol version or applies the request, and closes a
+   * connection whose request names another owner. A rejected request subscribes
+   * nothing new before the connection closes.
+   *
+   * This closes the caveat that an admitted connection can sync any owner,
+   * which {@link RelayConfig.isOwnerAllowed} alone cannot prevent: it checks
+   * only the OwnerId a connection names when it connects. It is the
+   * connection-account primitive of
+   * [#735](https://github.com/evoluhq/evolu/issues/735).
+   */
+  readonly authorizedOwners?: (
+    ownerId: OwnerId,
+    options: {
+      /** Aborted when the client disconnects while the relay waits. */
+      readonly signal: AbortSignal;
+      /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
+      readonly url: string;
+    },
+  ) => Awaitable<ReadonlyArray<OwnerId> | null>;
+
+  /**
+   * Optional callback that returns whether a connection may continue.
+   *
+   * The callback receives the {@link OwnerId} the connection named in its
+   * handshake, the handshake's request target as `url`, and whether the relay
+   * calls it from a heartbeat. A relay calls it before every request and on
+   * every heartbeat for each connection subscribed to an owner. A `false`
+   * result, a throw, or a check that a relay bounds and times out, unsubscribes
+   * the connection from every owner and closes it. A relay can thus revoke
+   * access that changes while a connection lives, including for an idle
+   * subscriber that only waits for broadcasts, without tracking sockets.
+   *
+   * A heartbeat call should force a fresh decision. Reusing a cached one would
+   * add the cache lifetime to the heartbeat interval, so the worst-case
+   * revocation delay would exceed one heartbeat. A request call may reuse a
+   * short cache.
+   */
+  readonly revalidateConnection?: (
+    ownerId: OwnerId,
+    options: {
+      /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
+      readonly url: string;
+      /**
+       * `true` on the heartbeat of a subscribed connection, `false` before a
+       * request.
+       */
+      readonly heartbeat: boolean;
     },
   ) => Awaitable<boolean>;
 }
@@ -200,7 +282,7 @@ export interface Relay extends AsyncDisposable {
    * write stores no write key either. {@link RelayConfig.isOwnerAllowed} is not
    * enough: it checks only the OwnerId a connection names when it connects, and
    * an admitted connection can sync any owner, such as one an app shares among
-   * its owners.
+   * its owners. Refuse those owners with {@link RelayConfig.authorizedOwners}.
    *
    * It deletes in one SQLite transaction, during which the relay serves no
    * connection, and which needs free disk space for a journal of about the

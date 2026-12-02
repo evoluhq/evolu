@@ -32,6 +32,7 @@ import {
   ownerIdToOwnerIdBytes,
   type OwnerWebSocketTransport,
   parseOwnerIdFromOwnerWebSocketTransportUrl,
+  parseProtocolHeader,
   type Relay,
   type RelayConfig,
   relayHeartbeatInterval,
@@ -83,6 +84,25 @@ export interface NodeJsRelayConfig extends RelayConfig {
 export type RelayDeps = CreateSqliteDriverDep & RandomDep & TimingSafeEqualDep;
 
 /**
+ * What the relay captured about an admitted connection: its handshake
+ * {@link OwnerId}, the handshake URL, and the owners it may sync, or `null` for
+ * any owner.
+ */
+interface ConnectionAdmission {
+  readonly ownerId: OwnerId;
+  readonly url: string;
+  readonly authorizedOwnerIds: ReadonlySet<OwnerId> | null;
+}
+
+/** What an admission fiber reports to the upgrade handler. */
+type ConnectionAuthorization =
+  | {
+      readonly type: "Allowed";
+      readonly authorizedOwnerIds: ReadonlySet<OwnerId> | null;
+    }
+  | { readonly type: "Denied" };
+
+/**
  * Dependencies for {@link createRelay} on Evolu's SQLite, which stores the
  * relay's database in plaintext with {@link createNodeJsSqliteDriver}.
  */
@@ -104,14 +124,14 @@ export const createRelayDeps = (): RelayDeps => ({
  * its requests wait, and it serves a request only after the previous reply is
  * written to the connection, so a client that sends requests faster than it
  * reads the replies is slowed down instead of growing the relay's memory. A
- * request waiting for an asynchronous `isOwnerWithinQuota` holds the later
- * requests of its connection, which the relay meanwhile neither reads nor
- * pings, so the callback should settle quickly. One answer makes a bounded
- * number of storage reads, so one request holds the relay only briefly. Limit
- * connections per IP address in a reverse proxy in front of the relay, and let
- * it keep an idle connection open for more than {@link relayHeartbeatInterval},
- * because the relay sends the heartbeats that {@link OwnerWebSocketTransport}
- * describes.
+ * request waiting for an asynchronous `isOwnerWithinQuota` or
+ * `revalidateConnection` holds the later requests of its connection, which the
+ * relay meanwhile neither reads nor pings, so the callbacks should settle
+ * quickly. One answer makes a bounded number of storage reads, so one request
+ * holds the relay only briefly. Limit connections per IP address in a reverse
+ * proxy in front of the relay, and let it keep an idle connection open for more
+ * than {@link relayHeartbeatInterval}, because the relay sends the heartbeats
+ * that {@link OwnerWebSocketTransport} describes.
  *
  * For uptime monitors and container health checks, the relay answers `GET` and
  * `HEAD` requests for `/health` with status 200 and `{"status":"ok"}` while its
@@ -140,7 +160,9 @@ export const createRelay =
     port = 443 as Port,
     name = "evolu-relay" as Name,
     isOwnerAllowed,
+    authorizedOwners,
     isOwnerWithinQuota,
+    revalidateConnection,
     pingInterval = "30s",
   }: NodeJsRelayConfig): Task<Relay, never, RelayDeps> =>
   async (run) => {
@@ -218,6 +240,109 @@ export const createRelay =
     const storage = createRelaySqliteStorage(deps)({ isOwnerWithinQuota });
     const relayRun = disposer.use(run.create({ storage }));
 
+    // What each admitted connection may sync, captured once at handshake.
+    const admissionBySocket = new WeakMap<WebSocket, ConnectionAdmission>();
+
+    // A missing admission fails closed: no owner, so no request is served.
+    const emptyOwnerIdSet: ReadonlySet<OwnerId> = new Set();
+
+    /** How long a connection's revalidation may take before it fails closed. */
+    const revalidationTimeout = "5s" as PositiveDuration;
+
+    /** A revalidation in flight, with the path that started it. */
+    interface InFlightRevalidation {
+      readonly heartbeat: boolean;
+      readonly promise: Promise<boolean>;
+    }
+
+    /**
+     * Revalidation in flight per connection, shared by the heartbeat ticks and
+     * the requests of that connection.
+     */
+    const revalidationBySocket = new WeakMap<WebSocket, InFlightRevalidation>();
+
+    /**
+     * Whether the relay may keep serving a connection, from
+     * {@link RelayConfig.revalidateConnection}. A heartbeat and the connection's
+     * requests await the same check, so a slow callback does not run once per
+     * request. A heartbeat never reuses a check the request path started,
+     * because it must force a fresh decision. A check that throws or takes
+     * longer than five seconds fails closed.
+     */
+    const getRevalidation = (
+      ws: WebSocket,
+      heartbeat: boolean,
+    ): Promise<boolean> => {
+      const revalidate = revalidateConnection;
+      if (revalidate === undefined) return Promise.resolve(true);
+      const inFlight = revalidationBySocket.get(ws);
+      if (inFlight !== undefined && (!heartbeat || inFlight.heartbeat)) {
+        return inFlight.promise;
+      }
+      // Every connection with this callback was admitted with an OwnerId.
+      const admission = admissionBySocket.get(ws);
+      if (admission === undefined) return Promise.resolve(false);
+
+      const check = async (): Promise<boolean> => {
+        const result = await tryAsync(
+          () =>
+            revalidate(admission.ownerId, {
+              url: admission.url,
+              heartbeat,
+            }),
+          (error) => ({ type: "OwnerAuthorizationError", error }) as const,
+        );
+        if (!result.ok) {
+          console.error(result.error.error);
+          return false;
+        }
+        return result.value;
+      };
+
+      let timeoutId: TimeoutId | undefined;
+      const timeout = new Promise<boolean>((resolve) => {
+        timeoutId = run.deps.time.setTimeout(() => {
+          resolve(false);
+        }, revalidationTimeout);
+      });
+
+      let entry: InFlightRevalidation | undefined;
+      const promise = (async () => {
+        try {
+          // A callback that never settles must not block revalidation forever.
+          return await Promise.race([check(), timeout]);
+        } finally {
+          if (timeoutId !== undefined) run.deps.time.clearTimeout(timeoutId);
+          // Remove only this entry; a heartbeat may have replaced it.
+          if (entry !== undefined && revalidationBySocket.get(ws) === entry) {
+            revalidationBySocket.delete(ws);
+          }
+        }
+      })();
+
+      entry = { heartbeat, promise };
+      revalidationBySocket.set(ws, entry);
+      return promise;
+    };
+
+    /**
+     * Revalidates every connection subscribed to an owner, so a revoked
+     * connection stops receiving broadcasts even when it sends no request.
+     */
+    const revalidateSubscribedSockets = (): void => {
+      if (revalidateConnection === undefined) return;
+      for (const client of wss.clients) {
+        if (client.readyState !== WebSocket.OPEN) continue;
+        if (ownerSocketRelation.aCountForB(client) === 0) continue;
+        void (async () => {
+          if (await getRevalidation(client, true)) return;
+          console.debug("revalidation refused the connection");
+          ownerSocketRelation.removeByB(client);
+          client.close(1008, "Connection not authorized");
+        })();
+      }
+    };
+
     const pingClients = (): void => {
       for (const client of wss.clients) {
         if (client.readyState !== WebSocket.OPEN) continue;
@@ -240,6 +365,7 @@ export const createRelay =
         // data arrives as frames of its own.
         client.send("");
       }
+      revalidateSubscribedSockets();
       pingTimeoutId = run.deps.time.setTimeout(pingClients, pingInterval);
     };
     pingTimeoutId = run.deps.time.setTimeout(pingClients, pingInterval);
@@ -256,19 +382,6 @@ export const createRelay =
         return;
       }
 
-      const completeUpgrade = () => {
-        socket.removeListener("error", console.debug);
-
-        wss.handleUpgrade(request, socket, head, (ws) => {
-          wss.emit("connection", ws, request);
-        });
-      };
-
-      if (!isOwnerAllowed) {
-        completeUpgrade();
-        return;
-      }
-
       const respondAndDestroy = (
         statusCode: keyof typeof HttpStatusTextByCode,
       ) => {
@@ -279,13 +392,23 @@ export const createRelay =
         socket.destroy();
       };
 
-      const requestUrl = request.url;
-      const ownerId = requestUrl
-        ? parseOwnerIdFromOwnerWebSocketTransportUrl(requestUrl)
+      const completeUpgrade = (admission: ConnectionAdmission) => {
+        socket.removeListener("error", console.debug);
+
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          admissionBySocket.set(ws, admission);
+          wss.emit("connection", ws, request);
+        });
+      };
+
+      const url = request.url;
+      const ownerId = url
+        ? parseOwnerIdFromOwnerWebSocketTransportUrl(url)
         : undefined;
 
-      if (!ownerId) {
-        console.debug("invalid or missing ownerId in URL", requestUrl);
+      if (!url || !ownerId) {
+        // A path can hold a credential, so log only that it was invalid.
+        console.debug("invalid or missing ownerId in URL");
         respondAndDestroy(400);
         return;
       }
@@ -295,12 +418,38 @@ export const createRelay =
         // ignores abort. The daemon runs in the root Run, so aborting the
         // current Run does not make its Fiber wait for the service Promise to
         // settle.
-        daemon(async (run) =>
-          tryAsync(
-            () => isOwnerAllowed(ownerId, { signal: run.signal }),
-            (error) => ({ type: "OwnerAuthorizationError", error }) as const,
-          ),
-        ),
+        daemon(async (run) => {
+          const admitOwner = isOwnerAllowed;
+          if (admitOwner !== undefined) {
+            const isAllowed = await tryAsync(
+              () => admitOwner(ownerId, { signal: run.signal, url }),
+              (error) => ({ type: "OwnerAuthorizationError", error }) as const,
+            );
+            if (!isAllowed.ok) return isAllowed;
+            if (!isAllowed.value) {
+              return ok<ConnectionAuthorization>({ type: "Denied" });
+            }
+          }
+
+          const authorizeOwners = authorizedOwners;
+          if (authorizeOwners !== undefined) {
+            const authorized = await tryAsync(
+              () => authorizeOwners(ownerId, { signal: run.signal, url }),
+              (error) => ({ type: "OwnerAuthorizationError", error }) as const,
+            );
+            if (!authorized.ok) return authorized;
+            return ok<ConnectionAuthorization>({
+              type: "Allowed",
+              authorizedOwnerIds:
+                authorized.value === null ? null : new Set(authorized.value),
+            });
+          }
+
+          return ok<ConnectionAuthorization>({
+            type: "Allowed",
+            authorizedOwnerIds: null,
+          });
+        }),
       );
 
       const abortAuthorization = () => {
@@ -329,13 +478,25 @@ export const createRelay =
           return;
         }
 
-        if (!result.value) {
+        if (result.value.type === "Denied") {
           console.debug("unauthorized owner", ownerId);
           respondAndDestroy(401);
           return;
         }
 
-        completeUpgrade();
+        // The client may disconnect while a callback still runs.
+        if (socket.destroyed) return;
+
+        const { authorizedOwnerIds } = result.value;
+        // A connection that may sync no owner, including the one it names,
+        // cannot serve a request.
+        if (authorizedOwnerIds !== null && !authorizedOwnerIds.has(ownerId)) {
+          console.debug("owner not authorized on connection", ownerId);
+          respondAndDestroy(401);
+          return;
+        }
+
+        completeUpgrade({ ownerId, url, authorizedOwnerIds });
       })();
     });
 
@@ -351,6 +512,17 @@ export const createRelay =
       request.socket.on("data", () => {
         activeSockets.add(ws);
       });
+
+      // The owners this connection may sync, captured when it was admitted. A
+      // missing admission fails closed when the relay bounds owners; without
+      // `authorizedOwners`, no owner is bound, as on earlier releases.
+      const admission = admissionBySocket.get(ws);
+      const authorizedOwnerIds =
+        admission !== undefined
+          ? admission.authorizedOwnerIds
+          : authorizedOwners === undefined
+            ? null
+            : emptyOwnerIdSet;
 
       const options: ApplyProtocolMessageAsRelayOptions = {
         subscribe: (ownerId) => {
@@ -419,6 +591,33 @@ export const createRelay =
             // before it would subscribe the closed connection again.
             const request = requests.shift();
             if (request === undefined) break;
+
+            // Check before serving, so a request cannot pass the owner check by
+            // naming its own owner, and so a rejected request never changes the
+            // subscription state.
+            const header = parseProtocolHeader(request);
+            if (
+              header.ok &&
+              authorizedOwnerIds !== null &&
+              !authorizedOwnerIds.has(header.value.ownerId)
+            ) {
+              console.debug(
+                "owner not authorized on connection",
+                header.value.ownerId,
+              );
+              requests.length = 0;
+              ownerSocketRelation.removeByB(ws);
+              ws.close(1008, "Owner not authorized");
+              break;
+            }
+
+            if (!(await getRevalidation(ws, false))) {
+              console.debug("revalidation refused the connection");
+              requests.length = 0;
+              ownerSocketRelation.removeByB(ws);
+              ws.close(1008, "Connection not authorized");
+              break;
+            }
 
             const response = await run.abortable(
               applyProtocolMessageAsRelay(request, options),

@@ -54,9 +54,12 @@ await runMain(deps)((run) => {
     createRelay({
       port: config.port,
 
-      // With isOwnerAllowed, the relay requires the OwnerId in the URL, as
+      // The relay requires the OwnerId in the URL, as
       // createOwnerWebSocketTransport adds it: ws://host:port/?ownerId=<ownerId>
-      // isOwnerAllowed: (_ownerId) => true,
+      // isOwnerAllowed also receives the handshake URL, so a relay behind a
+      // proxy can check a credential in the path. Keep that path out of access
+      // logs.
+      // isOwnerAllowed: (_ownerId, { url }) => true,
 
       isOwnerWithinQuota: (_ownerId, requiredBytes) =>
         maxOwnerBytes === undefined || requiredBytes <= maxOwnerBytes,
