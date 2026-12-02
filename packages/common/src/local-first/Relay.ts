@@ -193,18 +193,17 @@ export interface RelayConfig extends StorageConfig {
    * OwnerIds the connection may sync. `null` allows every owner; an empty array
    * allows none.
    *
-   * A relay calls it after it admits a connection and again before each
-   * request. A request that names an OwnerId outside the returned set is not
-   * served, and the relay closes the connection. A relay can thus revoke access
-   * that changes while a connection lives, such as the revocation of a device,
-   * on its next request without tracking sockets.
+   * A relay captures the result once, when it admits the connection, and does
+   * not call the callback again. Every request must name an OwnerId from that
+   * set in its protocol header; the relay checks it before it dispatches by
+   * protocol version or applies the request, and closes a connection whose
+   * request names another owner. A rejection changes no subscription.
    *
    * This closes the caveat that an admitted connection can sync any owner,
    * which {@link RelayConfig.isOwnerAllowed} alone cannot prevent: it checks
    * only the OwnerId a connection names when it connects. It is the
    * connection-account primitive of
-   * [#735](https://github.com/evoluhq/evolu/issues/735). An app that shares its
-   * data among owners returns every OwnerId its connection may sync.
+   * [#735](https://github.com/evoluhq/evolu/issues/735).
    */
   readonly authorizedOwners?: (
     ownerId: OwnerId,
@@ -213,6 +212,25 @@ export interface RelayConfig extends StorageConfig {
       readonly url: string;
     },
   ) => Awaitable<ReadonlyArray<OwnerId> | null>;
+
+  /**
+   * Optional callback that returns whether a connection may continue.
+   *
+   * The callback receives the {@link OwnerId} the connection named in its
+   * handshake and the handshake's request target as `url`. A relay calls it
+   * before every request and on every heartbeat for each connection subscribed
+   * to an owner. A `false` result, or a throw, unsubscribes the connection from
+   * every owner and closes it. A relay can thus revoke access that changes
+   * while a connection lives, including for an idle subscriber that only waits
+   * for broadcasts, without tracking sockets.
+   */
+  readonly revalidateConnection?: (
+    ownerId: OwnerId,
+    options: {
+      /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
+      readonly url: string;
+    },
+  ) => Awaitable<boolean>;
 }
 
 /**

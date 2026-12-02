@@ -16,6 +16,7 @@ import {
   createPanicAbortReason,
   createXChaCha20Poly1305,
   isPlainObject,
+  NonNegativeInt,
   Port,
   PositiveMillis,
   sql,
@@ -1130,7 +1131,7 @@ describe("createRelay", () => {
     assertEqual(url, `/device-cert-1/?ownerId=${testAppOwner.id}`);
   });
 
-  it("rejects a request for an owner the connection may not sync", async () => {
+  it("rejects a request for an owner the connection was not admitted for", async () => {
     await using setup = await startTestRelay({
       authorizedOwners: () => [testAppOwner.id],
     });
@@ -1167,6 +1168,119 @@ describe("createRelay", () => {
       ),
       [0, 0, 0, 0],
     );
+  });
+
+  it("rejects an OtherVersion request for an owner the connection was not admitted for", async () => {
+    await using setup = await startTestRelay({
+      authorizedOwners: () => [testAppOwner.id],
+    });
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+    let closeCode: number | null = null;
+    socket.socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
+
+    socket.send(
+      createProtocolMessageBuffer(testRelayAppOwner2.id, {
+        messageType: MessageType.Request,
+        version: 2 as NonNegativeInt,
+      }).unwrap(),
+    );
+
+    await assertEventually(() => closeCode !== null);
+    assertEqual(closeCode, 1008);
+  });
+
+  it("rejects a request when revalidation fails", async () => {
+    let isAllowed = true;
+    await using setup = await startTestRelay({
+      revalidateConnection: () => isAllowed,
+    });
+    const { console } = setup;
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+    console.clearEntries();
+    let closeCode: number | null = null;
+    socket.socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
+
+    isAllowed = false;
+    socket.send(
+      createProtocolMessageBuffer(testAppOwner.id, {
+        messageType: MessageType.Request,
+        subscriptionFlag: SubscriptionFlags.Subscribe,
+      }).unwrap(),
+    );
+
+    await assertEventually(() => closeCode !== null);
+    assertEqual(closeCode, 1008);
+    assertFalse(
+      console
+        .getEntriesSnapshot()
+        .some(
+          (entry) => entry.method === "debug" && entry.args[0] === "subscribe",
+        ),
+    );
+  });
+
+  it("revalidates subscribed connections on the heartbeat", async () => {
+    let isAllowed = true;
+    await using setup = await startTestRelay({
+      pingInterval: "50ms",
+      revalidateConnection: () => isAllowed,
+    });
+    const { time } = setup.run.deps;
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+    const subscribed = socket.waitForMessage();
+    socket.send(
+      createProtocolMessageBuffer(testAppOwner.id, {
+        messageType: MessageType.Request,
+        subscriptionFlag: SubscriptionFlags.Subscribe,
+      }).unwrap(),
+    );
+    await subscribed;
+
+    let receivedBroadcasts = 0;
+    socket.socket.addEventListener("message", (event) => {
+      // The relay's heartbeat is an empty string; broadcasts are binary.
+      if (event.data !== "") receivedBroadcasts++;
+    });
+    let closeCode: number | null = null;
+    socket.socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
+
+    // The socket sends no request after subscribing, so only the heartbeat
+    // tick can revoke it.
+    isAllowed = false;
+    time.advance("50ms");
+    await assertEventually(() => closeCode !== null);
+    assertEqual(closeCode, 1008);
+
+    // A later write reaches no revoked subscriber.
+    isAllowed = true;
+    await using writer = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+    const written = writer.waitForMessage();
+    writer.send(
+      createProtocolUploadFromCrdtMessages(setupCryptoDeps(setup.run.deps))(
+        testAppOwner,
+        [testCreateCrdtMessage(testCreateId()(), 1, "Victoria")],
+      ).message,
+    );
+    await written;
+
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 100);
+    });
+    assertEqual(receivedBroadcasts, 0);
   });
 
   it("syncs any owner without authorizedOwners", async () => {

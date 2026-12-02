@@ -3,4 +3,4 @@
 "@evolu/nodejs": minor
 ---
 
-`RelayConfig.authorizedOwners` returns the owners a connection may sync. A relay calls it after admission and before each request, rejects a request that names another owner and closes the connection, so a relay can revoke access that changes while a connection lives. `null` keeps the previous behavior, which syncs any owner.
+`RelayConfig.authorizedOwners` returns the owners a connection may sync, captured once when the relay admits it. The relay rejects a request whose protocol header names another owner before it dispatches by version or applies it, and closes the connection. `RelayConfig.revalidateConnection` is called before every request and on every heartbeat for each connection subscribed to an owner; `false` unsubscribes it from every owner and closes it, so revocation reaches an idle subscriber. Both callbacks default to today's behavior: any owner, no revalidation.
