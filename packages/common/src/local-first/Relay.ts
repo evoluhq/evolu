@@ -40,6 +40,7 @@ import {
   // OwnerTransport,
   type OwnerWebSocketTransport,
   OwnerWriteKey,
+  type RelayUrl,
 } from "./Owner.ts";
 import type { ProtocolWriteError, ProtocolWriteKeyError } from "./Protocol.ts";
 import type {
@@ -76,8 +77,15 @@ export interface RelayConfig extends StorageConfig {
    * relay. If this callback is not provided, all owners are allowed.
    *
    * The callback receives the {@link OwnerId} and an options object with an
-   * abort `AbortSignal`, and returns a {@link Awaitable} boolean: `true` to
-   * allow access, or `false` to deny.
+   * abort `AbortSignal` and the request target of the WebSocket handshake as
+   * `url`, and returns a {@link Awaitable} boolean: `true` to allow access, or
+   * `false` to deny.
+   *
+   * A relay that admits a connection by a credential beyond the OwnerId takes
+   * it in the path, because {@link RelayUrl} has no query; the relay reads it
+   * from `url`. Such a credential is visible to every proxy and access log on
+   * the way, and admits every owner on that relay unless the connection is also
+   * owner bound, so the proxy must rate-limit it.
    *
    * The callback can be synchronous (for SQLite or in-memory checks) or
    * asynchronous (for calling remote APIs).
@@ -133,9 +141,11 @@ export interface RelayConfig extends StorageConfig {
    * const appOwner = createAppOwner(
    *   createOwnerSecret({ randomBytes: createRandomBytes() }),
    * );
-   * // Client: include the OwnerId so the relay can admit the connection.
+   * // Client: put the relay's path credential in the URL and include the
+   * // OwnerId so the relay can admit the connection.
+   * const relayToken = "device-cert-1";
    * const transport = createOwnerWebSocketTransport({
-   *   url: RelayUrl.orThrow("wss://relay.evolu.dev/"),
+   *   url: RelayUrl.orThrow(`wss://relay.evolu.dev/${relayToken}/`),
    *   ownerId: appOwner.id,
    * });
    *
@@ -152,18 +162,23 @@ export interface RelayConfig extends StorageConfig {
    *   true
    * >();
    *
-   * // Relay: accept owners allowed by the app's access policy.
+   * // Relay: accept owners allowed by the app's access policy that present
+   * // the expected path credential.
    * type IsOwnerAllowed = NonNullable<RelayConfig["isOwnerAllowed"]>;
    * const allowedOwnerIds = new Set([appOwner.id]);
-   * const isOwnerAllowed: IsOwnerAllowed = (ownerId, { signal }) =>
-   *   !signal.aborted && allowedOwnerIds.has(ownerId);
+   * const isOwnerAllowed: IsOwnerAllowed = (ownerId, { signal, url }) =>
+   *   !signal.aborted &&
+   *   allowedOwnerIds.has(ownerId) &&
+   *   url.startsWith(`/${relayToken}/`);
    *
    * assertEqual(
    *   await isOwnerAllowed(appOwner.id, {
    *     signal: new AbortController().signal,
+   *     url: `/${relayToken}/?ownerId=${appOwner.id}`,
    *   }),
    *   true,
    * );
+   * assertTrue(transport.url.includes(`/${relayToken}/`));
    * assertTrue(transport.url.includes(`ownerId=${appOwner.id}`));
    * ```
    */
@@ -172,6 +187,8 @@ export interface RelayConfig extends StorageConfig {
     options: {
       /** Aborted when the relay stops waiting for the access check. */
       readonly signal: AbortSignal;
+      /** The request target of the WebSocket handshake, such as `/?ownerId=...`. */
+      readonly url: string;
     },
   ) => Awaitable<boolean>;
 }
