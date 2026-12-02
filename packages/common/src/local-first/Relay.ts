@@ -203,10 +203,12 @@ export interface RelayConfig extends StorageConfig {
    * allows none.
    *
    * A relay captures the result once, when it admits the connection, and does
-   * not call the callback again. Every request must name an OwnerId from that
-   * set in its protocol header; the relay checks it before it dispatches by
-   * protocol version or applies the request, and closes a connection whose
-   * request names another owner. A rejection changes no subscription.
+   * not call the callback again. It waits for the callback during the upgrade
+   * and aborts it if the client disconnects first. Every request must name an
+   * OwnerId from that set in its protocol header; the relay checks it before it
+   * dispatches by protocol version or applies the request, and closes a
+   * connection whose request names another owner. A rejected request subscribes
+   * nothing new before the connection closes.
    *
    * This closes the caveat that an admitted connection can sync any owner,
    * which {@link RelayConfig.isOwnerAllowed} alone cannot prevent: it checks
@@ -228,10 +230,11 @@ export interface RelayConfig extends StorageConfig {
    * The callback receives the {@link OwnerId} the connection named in its
    * handshake and the handshake's request target as `url`. A relay calls it
    * before every request and on every heartbeat for each connection subscribed
-   * to an owner. A `false` result, or a throw, unsubscribes the connection from
-   * every owner and closes it. A relay can thus revoke access that changes
-   * while a connection lives, including for an idle subscriber that only waits
-   * for broadcasts, without tracking sockets.
+   * to an owner. A `false` result, a throw, or a check that a relay bounds and
+   * times out, unsubscribes the connection from every owner and closes it. A
+   * relay can thus revoke access that changes while a connection lives,
+   * including for an idle subscriber that only waits for broadcasts, without
+   * tracking sockets.
    */
   readonly revalidateConnection?: (
     ownerId: OwnerId,

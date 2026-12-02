@@ -94,6 +94,14 @@ interface ConnectionAdmission {
   readonly authorizedOwnerIds: ReadonlySet<OwnerId> | null;
 }
 
+/** What an admission fiber reports to the upgrade handler. */
+type ConnectionAuthorization =
+  | {
+      readonly type: "Allowed";
+      readonly authorizedOwnerIds: ReadonlySet<OwnerId> | null;
+    }
+  | { readonly type: "Denied" };
+
 /**
  * Dependencies for {@link createRelay} on Evolu's SQLite, which stores the
  * relay's database in plaintext with {@link createNodeJsSqliteDriver}.
@@ -235,43 +243,63 @@ export const createRelay =
     // What each admitted connection may sync, captured once at handshake.
     const admissionBySocket = new WeakMap<WebSocket, ConnectionAdmission>();
 
+    /** How long a connection's revalidation may take before it fails closed. */
+    const revalidationTimeout = "5s" as PositiveDuration;
+
     /**
-     * The owners a connection may sync, or `null` for any owner. Returns an
-     * error when {@link RelayConfig.authorizedOwners} throws.
+     * Revalidation in flight per connection, shared by the heartbeat and the
+     * requests of that connection.
      */
-    const getAuthorizedOwnerIds = async (ownerId: OwnerId, url: string) =>
-      authorizedOwners === undefined
-        ? ok(null)
-        : tryAsync(
-            () => authorizedOwners(ownerId, { url }),
-            (error) => ({ type: "OwnerAuthorizationError", error }) as const,
-          );
+    const revalidationBySocket = new WeakMap<WebSocket, Promise<boolean>>();
 
     /**
      * Whether the relay may keep serving a connection, from
-     * {@link RelayConfig.revalidateConnection}. Returns `true` when the callback
-     * is not provided, and `false` when it throws.
+     * {@link RelayConfig.revalidateConnection}. The heartbeat and the
+     * connection's requests await the same check, so a slow callback does not
+     * run once per request. A check that throws or takes longer than five
+     * seconds fails closed.
      */
-    const revalidateSocket = async (ws: WebSocket): Promise<boolean> => {
+    const getRevalidation = (ws: WebSocket): Promise<boolean> => {
       const revalidate = revalidateConnection;
-      if (revalidate === undefined) return true;
+      if (revalidate === undefined) return Promise.resolve(true);
+      const inFlight = revalidationBySocket.get(ws);
+      if (inFlight !== undefined) return inFlight;
       // Every connection with this callback was admitted with an OwnerId.
       const admission = admissionBySocket.get(ws);
-      if (admission === undefined) return false;
-      const result = await tryAsync(
-        () => revalidate(admission.ownerId, { url: admission.url }),
-        (error) => ({ type: "OwnerAuthorizationError", error }) as const,
-      );
-      if (!result.ok) {
-        console.error(result.error.error);
-        return false;
-      }
-      return result.value;
-    };
+      if (admission === undefined) return Promise.resolve(false);
 
-    // A connection whose revalidation is in flight, so a slow callback does not
-    // queue one check per heartbeat.
-    const revalidatingSockets = new WeakSet<WebSocket>();
+      const check = async (): Promise<boolean> => {
+        const result = await tryAsync(
+          () => revalidate(admission.ownerId, { url: admission.url }),
+          (error) => ({ type: "OwnerAuthorizationError", error }) as const,
+        );
+        if (!result.ok) {
+          console.error(result.error.error);
+          return false;
+        }
+        return result.value;
+      };
+
+      let timeoutId: TimeoutId | undefined;
+      const timeout = new Promise<boolean>((resolve) => {
+        timeoutId = run.deps.time.setTimeout(() => {
+          resolve(false);
+        }, revalidationTimeout);
+      });
+
+      const revalidation = (async () => {
+        try {
+          // A callback that never settles must not block revalidation forever.
+          return await Promise.race([check(), timeout]);
+        } finally {
+          if (timeoutId !== undefined) run.deps.time.clearTimeout(timeoutId);
+          revalidationBySocket.delete(ws);
+        }
+      })();
+
+      revalidationBySocket.set(ws, revalidation);
+      return revalidation;
+    };
 
     /**
      * Revalidates every connection subscribed to an owner, so a revoked
@@ -282,17 +310,11 @@ export const createRelay =
       for (const client of wss.clients) {
         if (client.readyState !== WebSocket.OPEN) continue;
         if (ownerSocketRelation.aCountForB(client) === 0) continue;
-        if (revalidatingSockets.has(client)) continue;
-        revalidatingSockets.add(client);
         void (async () => {
-          try {
-            if (await revalidateSocket(client)) return;
-            console.debug("revalidation refused the connection");
-            ownerSocketRelation.removeByB(client);
-            client.close(1008, "Connection not authorized");
-          } finally {
-            revalidatingSockets.delete(client);
-          }
+          if (await getRevalidation(client)) return;
+          console.debug("revalidation refused the connection");
+          ownerSocketRelation.removeByB(client);
+          client.close(1008, "Connection not authorized");
         })();
       }
     };
@@ -346,11 +368,11 @@ export const createRelay =
         socket.destroy();
       };
 
-      const completeUpgrade = (admission: ConnectionAdmission | null) => {
+      const completeUpgrade = (admission: ConnectionAdmission) => {
         socket.removeListener("error", console.debug);
 
         wss.handleUpgrade(request, socket, head, (ws) => {
-          if (admission !== null) admissionBySocket.set(ws, admission);
+          admissionBySocket.set(ws, admission);
           wss.emit("connection", ws, request);
         });
       };
@@ -361,43 +383,53 @@ export const createRelay =
         : undefined;
 
       if (!url || !ownerId) {
-        // The admission callbacks need the OwnerId the connection names.
-        if (
-          isOwnerAllowed !== undefined ||
-          authorizedOwners !== undefined ||
-          revalidateConnection !== undefined
-        ) {
-          // A path can hold a credential, so log only that it was invalid.
-          console.debug("invalid or missing ownerId in URL");
-          respondAndDestroy(400);
-          return;
-        }
-        completeUpgrade(null);
+        // A path can hold a credential, so log only that it was invalid.
+        console.debug("invalid or missing ownerId in URL");
+        respondAndDestroy(400);
         return;
       }
 
-      const authorizationFiber = isOwnerAllowed
-        ? relayRun.abortable(
-            // Use daemon because authorization can call an external service
-            // that ignores abort. The daemon runs in the root Run, so aborting
-            // the current Run does not make its Fiber wait for the service
-            // Promise to settle.
-            daemon(async (run) =>
-              tryAsync(
-                () =>
-                  isOwnerAllowed(ownerId, {
-                    signal: run.signal,
-                    url,
-                  }),
-                (error) =>
-                  ({ type: "OwnerAuthorizationError", error }) as const,
-              ),
-            ),
-          )
-        : null;
+      const authorizationFiber = relayRun.abortable(
+        // Use daemon because authorization can call an external service that
+        // ignores abort. The daemon runs in the root Run, so aborting the
+        // current Run does not make its Fiber wait for the service Promise to
+        // settle.
+        daemon(async (run) => {
+          const admitOwner = isOwnerAllowed;
+          if (admitOwner !== undefined) {
+            const isAllowed = await tryAsync(
+              () => admitOwner(ownerId, { signal: run.signal, url }),
+              (error) => ({ type: "OwnerAuthorizationError", error }) as const,
+            );
+            if (!isAllowed.ok) return isAllowed;
+            if (!isAllowed.value) {
+              return ok<ConnectionAuthorization>({ type: "Denied" });
+            }
+          }
+
+          const authorizeOwners = authorizedOwners;
+          if (authorizeOwners !== undefined) {
+            const authorized = await tryAsync(
+              () => authorizeOwners(ownerId, { url }),
+              (error) => ({ type: "OwnerAuthorizationError", error }) as const,
+            );
+            if (!authorized.ok) return authorized;
+            return ok<ConnectionAuthorization>({
+              type: "Allowed",
+              authorizedOwnerIds:
+                authorized.value === null ? null : new Set(authorized.value),
+            });
+          }
+
+          return ok<ConnectionAuthorization>({
+            type: "Allowed",
+            authorizedOwnerIds: null,
+          });
+        }),
+      );
 
       const abortAuthorization = () => {
-        authorizationFiber?.abort({
+        authorizationFiber.abort({
           type: "WebSocketUpgradeSocketClosed",
         });
       };
@@ -406,7 +438,7 @@ export const createRelay =
       socket.once("error", abortAuthorization);
 
       void (async () => {
-        const result = authorizationFiber ? await authorizationFiber : ok(true);
+        const result = await authorizationFiber;
 
         socket.removeListener("close", abortAuthorization);
         socket.removeListener("error", abortAuthorization);
@@ -422,40 +454,24 @@ export const createRelay =
           return;
         }
 
-        if (!result.value) {
+        if (result.value.type === "Denied") {
           console.debug("unauthorized owner", ownerId);
           respondAndDestroy(401);
           return;
         }
 
-        // Capture the owners this connection may sync, once. A connection that
-        // may sync no owner cannot serve a request, so refuse it here.
-        const authorizedOwnerIds = await getAuthorizedOwnerIds(
-          ownerId,
-          request.url ?? "",
-        );
-        if (!authorizedOwnerIds.ok) {
-          console.error(authorizedOwnerIds.error.error);
-          respondAndDestroy(503);
-          return;
-        }
-        if (
-          authorizedOwnerIds.value !== null &&
-          authorizedOwnerIds.value.length === 0
-        ) {
+        // The client may disconnect while a callback still runs.
+        if (socket.destroyed) return;
+
+        const { authorizedOwnerIds } = result.value;
+        // A connection that may sync no owner cannot serve a request.
+        if (authorizedOwnerIds !== null && authorizedOwnerIds.size === 0) {
           console.debug("no owner authorized for connection", ownerId);
           respondAndDestroy(401);
           return;
         }
 
-        completeUpgrade({
-          ownerId,
-          url: request.url ?? "",
-          authorizedOwnerIds:
-            authorizedOwnerIds.value === null
-              ? null
-              : new Set(authorizedOwnerIds.value),
-        });
+        completeUpgrade({ ownerId, url, authorizedOwnerIds });
       })();
     });
 
@@ -563,7 +579,7 @@ export const createRelay =
               break;
             }
 
-            if (!(await revalidateSocket(ws))) {
+            if (!(await getRevalidation(ws))) {
               console.debug("revalidation refused the connection");
               requests.length = 0;
               ownerSocketRelation.removeByB(ws);

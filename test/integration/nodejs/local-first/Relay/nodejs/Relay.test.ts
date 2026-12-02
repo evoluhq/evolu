@@ -1145,6 +1145,34 @@ describe("createRelay", () => {
     assertEqual(response.statusCode, 401);
   });
 
+  it("answers 503 when authorizedOwners throws", async () => {
+    await using setup = await startTestRelay({
+      authorizedOwners: () => {
+        throw new Error("registration unavailable");
+      },
+    });
+
+    const response = await testSendWebSocketUpgradeRequest(
+      setup.relay.port,
+      `/?ownerId=${testAppOwner.id}`,
+    );
+
+    assertEqual(response.statusCode, 503);
+  });
+
+  it("rejects a connection that may sync no owner", async () => {
+    await using setup = await startTestRelay({
+      authorizedOwners: () => [],
+    });
+
+    const response = await testSendWebSocketUpgradeRequest(
+      setup.relay.port,
+      `/?ownerId=${testAppOwner.id}`,
+    );
+
+    assertEqual(response.statusCode, 401);
+  });
+
   it("rejects a request for an owner the connection was not admitted for", async () => {
     await using setup = await startTestRelay({
       authorizedOwners: () => [testAppOwner.id],
@@ -1195,6 +1223,11 @@ describe("createRelay", () => {
     socket.socket.addEventListener("close", (event) => {
       closeCode = event.code;
     });
+    let replies = 0;
+    socket.socket.addEventListener("message", (event) => {
+      // The relay's heartbeat is an empty string; a reply is not.
+      if (event.data !== "") replies++;
+    });
 
     socket.send(
       createProtocolMessageBuffer(testRelayAppOwner2.id, {
@@ -1205,6 +1238,7 @@ describe("createRelay", () => {
 
     await assertEventually(() => closeCode !== null);
     assertEqual(closeCode, 1008);
+    assertEqual(replies, 0);
   });
 
   it("rejects a request when revalidation fails", async () => {
@@ -1239,6 +1273,63 @@ describe("createRelay", () => {
           (entry) => entry.method === "debug" && entry.args[0] === "subscribe",
         ),
     );
+  });
+
+  it("closes a connection when revalidation throws", async () => {
+    await using setup = await startTestRelay({
+      revalidateConnection: () => {
+        throw new Error("status cache unavailable");
+      },
+    });
+    await using socket = await setupRelayWebSocket(
+      `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`,
+    );
+    let closeCode: number | null = null;
+    socket.socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
+
+    socket.send(
+      createProtocolMessageBuffer(testAppOwner.id, {
+        messageType: MessageType.Request,
+        subscriptionFlag: SubscriptionFlags.Subscribe,
+      }).unwrap(),
+    );
+
+    await assertEventually(() => closeCode !== null);
+    assertEqual(closeCode, 1008);
+  });
+
+  it("skips connections subscribed to no owner on the heartbeat", async () => {
+    let isAllowed = true;
+    await using setup = await startTestRelay({
+      pingInterval: "50ms",
+      revalidateConnection: () => isAllowed,
+    });
+    const { time } = setup.run.deps;
+    const url = `ws://127.0.0.1:${setup.relay.port}/?ownerId=${testAppOwner.id}`;
+    await using subscriber = await setupRelayWebSocket(url);
+    await using idle = await setupRelayWebSocket(url);
+
+    const subscribed = subscriber.waitForMessage();
+    subscriber.send(
+      createProtocolMessageBuffer(testAppOwner.id, {
+        messageType: MessageType.Request,
+        subscriptionFlag: SubscriptionFlags.Subscribe,
+      }).unwrap(),
+    );
+    await subscribed;
+
+    let subscriberClosed = false;
+    subscriber.socket.addEventListener("close", () => {
+      subscriberClosed = true;
+    });
+
+    isAllowed = false;
+    time.advance("50ms");
+    await assertEventually(() => subscriberClosed);
+
+    assertEqual(idle.socket.readyState, WebSocket.OPEN);
   });
 
   it("revalidates subscribed connections on the heartbeat", async () => {
