@@ -1127,7 +1127,21 @@ describe("createRelay", () => {
       `ws://127.0.0.1:${setup.relay.port}/device-cert-1/?ownerId=${testAppOwner.id}`,
     );
 
+    assertNotUndefined(url);
     assertEqual(url, `/device-cert-1/?ownerId=${testAppOwner.id}`);
+  });
+
+  it("rejects websocket upgrades without the handshake path credential", async () => {
+    await using setup = await startTestRelay({
+      isOwnerAllowed: (_ownerId, { url }) => url.includes("/device-cert-1/"),
+    });
+
+    const response = await testSendWebSocketUpgradeRequest(
+      setup.relay.port,
+      `/device-cert-2/?ownerId=${testAppOwner.id}`,
+    );
+
+    assertEqual(response.statusCode, 401);
   });
 
   it("aborts pending owner authorization when relay is disposed", async () => {
@@ -1976,6 +1990,63 @@ describe("createRelay", () => {
       [["HTTP/1.1 400 Bad Request\r\n\r\n"]],
     );
     assertEqual(socket.destroy.mock.callCount(), 1);
+  });
+
+  it("logs an invalid upgrade URL without its path credential", async (t) => {
+    const { relayModule, server } = await loadRelayModuleWithMockedTransport(
+      t.mock,
+    );
+
+    const console = testCreateConsole();
+    await using run = testCreateRun({
+      ...relayModule.createRelayDeps(),
+      console,
+    });
+    await using _relay = await run.ok(
+      relayModule.createRelay({
+        port: Port.orThrow(0),
+        name: testName,
+        isOwnerAllowed: constTrue,
+        isOwnerWithinQuota: () => true,
+      }),
+    );
+
+    class FakeSocket extends EventEmitter {
+      destroyed = false;
+
+      readonly write = t.mock.fn((_chunk: string) => true);
+
+      readonly destroy = t.mock.fn(() => {
+        this.destroyed = true;
+      });
+    }
+
+    const socket = new FakeSocket();
+    const pathCredential = "device-cert-secret";
+
+    server.emit(
+      "upgrade",
+      { url: `/${pathCredential}/?ownerId=invalid` },
+      socket,
+      new Uint8Array(),
+    );
+
+    assertEqual(socket.destroy.mock.callCount(), 1);
+    const entries = console.getEntriesSnapshot();
+    const invalidUrlEntries = entries.filter(
+      (entry) => entry.args[0] === "invalid or missing ownerId in URL",
+    );
+    assertSame(invalidUrlEntries.length, 1);
+    assertEqual(invalidUrlEntries[0].args, [
+      "invalid or missing ownerId in URL",
+    ]);
+    assertFalse(
+      entries.some((entry) =>
+        entry.args.some(
+          (arg) => typeof arg === "string" && arg.includes(pathCredential),
+        ),
+      ),
+    );
   });
 
   it("does not write rejection response for already destroyed upgrade sockets", async (t) => {

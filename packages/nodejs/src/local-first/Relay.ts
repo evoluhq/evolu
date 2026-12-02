@@ -279,13 +279,14 @@ export const createRelay =
         socket.destroy();
       };
 
-      const requestUrl = request.url;
-      const ownerId = requestUrl
-        ? parseOwnerIdFromOwnerWebSocketTransportUrl(requestUrl)
+      const url = request.url;
+      const ownerId = url
+        ? parseOwnerIdFromOwnerWebSocketTransportUrl(url)
         : undefined;
 
-      if (!ownerId) {
-        console.debug("invalid or missing ownerId in URL", requestUrl);
+      if (!url || !ownerId) {
+        // A path can hold a credential, so log only that it was invalid.
+        console.debug("invalid or missing ownerId in URL");
         respondAndDestroy(400);
         return;
       }
@@ -300,7 +301,7 @@ export const createRelay =
             () =>
               isOwnerAllowed(ownerId, {
                 signal: run.signal,
-                url: request.url ?? "",
+                url,
               }),
             (error) => ({ type: "OwnerAuthorizationError", error }) as const,
           ),
