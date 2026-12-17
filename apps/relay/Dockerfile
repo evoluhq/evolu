@@ -4,7 +4,7 @@
 # Dependabot proposes each Node.js 24 release and base rebuild a week after it
 # is published (.github/dependabot.yml).
 # droast ignore=DF011 reason="The published Relay package needs the Node runtime; no separate compilation stage is needed."
-FROM node:24.22.2-alpine@sha256:a34ab6d7f6f4813f4d0c5469d74685604b962fbdbf5793a7bc7b4998ecb867c8
+FROM node:24.23.0-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54
 
 # The published @evolu/relay version, or a packed tarball path relative to the
 # build context for verifying unpublished changes (see CONTRIBUTING.md). Why the
