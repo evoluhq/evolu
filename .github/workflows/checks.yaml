@@ -384,7 +384,7 @@ jobs:
       # The glibc build runs the Node.js of .nvmrc, an official build, which
       # runs on glibc 2.28 and installs the Node-API headers the build needs.
       # Alpine's image has its own, of the same version.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ".nvmrc"
           package-manager-cache: false
@@ -459,7 +459,7 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select --switch /Applications/Xcode_16.4.app
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ".nvmrc"
           package-manager-cache: false
