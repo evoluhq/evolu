@@ -450,6 +450,14 @@ export function fetch(
   return async (run) => {
     const { signal } = run;
 
+    // Node.js adds a `stack` property to the abort reason fetch rejects with
+    // (https://github.com/nodejs/undici/pull/4812), and AbortError.is would
+    // reject the changed reason, so native fetch never gets the Run's reason.
+    const nativeAbortController = new AbortController();
+    run.onAbort(() => {
+      nativeAbortController.abort();
+    });
+
     // Abort control flow wins over step errors, normalizing host abort errors
     // from native fetch, body reads, body cancel, and consumers.
     const orAbort = (error: unknown): unknown => {
@@ -458,7 +466,11 @@ export function fetch(
     };
 
     const fetched = await tryAsync(
-      () => run.deps.nativeFetch(input, { ...init, signal }),
+      () =>
+        run.deps.nativeFetch(input, {
+          ...init,
+          signal: nativeAbortController.signal,
+        }),
       orAbort,
     );
     let result: Result<unknown, unknown>;

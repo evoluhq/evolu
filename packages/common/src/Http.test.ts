@@ -4,6 +4,7 @@ import {
   assertErr,
   assertFalse,
   assertInstanceOf,
+  assertLength,
   assertOk,
   assertRejects,
   assertSame,
@@ -30,7 +31,7 @@ import {
 import { assertType } from "./Type.ts";
 
 describe("fetch", () => {
-  it("uses deps.nativeFetch with init and the Task Run signal", async () => {
+  it("uses deps.nativeFetch with init and its own signal", async () => {
     const headers = new Headers({ accept: "text/plain" });
     const nativeFetch = testCreateNativeFetch(() => new Response("hello"));
     await using run = testCreateRun({ nativeFetch });
@@ -39,12 +40,12 @@ describe("fetch", () => {
     const result = await fiber;
 
     assertOk(result, "hello");
-    assertEqual(nativeFetch.calls, [
-      {
-        input: "/hello",
-        init: { headers, signal: fiber.run.signal },
-      },
-    ]);
+    assertLength(nativeFetch.calls, 1);
+    const { input, init } = nativeFetch.calls[0];
+    assertSame(input, "/hello");
+    assertSame(init?.headers, headers);
+    assertInstanceOf(init?.signal, AbortSignal);
+    assertFalse(init.signal === fiber.run.signal);
   });
 
   it("returns FetchTransportError when the test default nativeFetch is not replaced", async () => {
@@ -690,6 +691,34 @@ describe("fetch", () => {
     });
 
     describe("host abort normalization", () => {
+      it("keeps the Run AbortError intact when native fetch changes the reason it rejects with", async () => {
+        const nativeFetchStarted = Promise.withResolvers<void>();
+        const nativeFetch = testCreateNativeFetch(
+          (_input, init) =>
+            new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  const reason = init.signal?.reason as Error;
+                  // Node.js does this.
+                  Error.captureStackTrace(reason);
+                  reject(reason);
+                },
+                { once: true },
+              );
+              nativeFetchStarted.resolve();
+            }),
+        );
+        await using run = testCreateRun({ nativeFetch });
+
+        const fiber = run.abortable(fetch("/abort", "text"));
+
+        await nativeFetchStarted.promise;
+        fiber.abort(testAbortReason);
+
+        assertEqual(await fiber, err(testAbortError));
+      });
+
       it("normalizes a host abort error from native fetch", async () => {
         const nativeFetchStarted = Promise.withResolvers<void>();
         const nativeFetch = testCreateNativeFetch(
